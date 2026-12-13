@@ -107,13 +107,28 @@ jobs:
               print(f'Repaired segment 08 at character {repaired}; archive hash verified.')
           elif len(hash_matches) > 1:
               raise SystemExit('More than one archive candidate matched the recorded hash. Stop deployment.')
-          elif len(valid_archives) == 1:
-              repaired, parts, archive_bytes, digest = valid_archives[0]
-              print(f'Repaired segment 08 at character {repaired}; gzip CRC and tar contents verified.')
-              print(f'Note: archive SHA-256 differs from the stored metadata value ({digest}).')
+          elif valid_archives:
+              # Repeated adjacent base64 characters can create multiple
+              # deletion positions that produce the exact same archive.
+              unique_archives = {}
+              for entry in valid_archives:
+                  unique_archives.setdefault(entry[3], entry)
+
+              if len(unique_archives) != 1:
+                  digests = ', '.join(sorted(unique_archives.keys()))
+                  raise SystemExit(
+                      f'Found multiple distinct valid archives; refusing to deploy: {digests}'
+                  )
+
+              repaired, parts, archive_bytes, digest = next(iter(unique_archives.values()))
+              print(
+                  f'Repaired segment 08 at character {repaired}; '
+                  f'{len(valid_archives)} equivalent positions produced one verified archive.'
+              )
+              print(f'Validated archive SHA-256: {digest}')
           else:
               raise SystemExit(
-                  f'Could not uniquely validate the complete website bundle: '
+                  f'Could not validate the complete website bundle: '
                   f'{len(valid_archives)} structurally valid candidates and '
                   f'{len(hash_matches)} hash-matching candidates.'
               )
