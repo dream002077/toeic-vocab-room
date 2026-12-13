@@ -157,6 +157,41 @@ jobs:
           print('Website bundle validated and extracted successfully.')
           PY
 
+      - name: Apply TOEIC feature updates
+        shell: bash
+        run: |
+          cp feature-updates.js site/feature-updates.js
+          python - <<'PY'
+          from pathlib import Path
+
+          index_path = Path('site/index.html')
+          html = index_path.read_text(encoding='utf-8')
+          app_tag = '<script src="app.js" defer></script>'
+          feature_tag = '<script src="./feature-updates.js" defer></script>'
+          if feature_tag not in html:
+              if app_tag not in html:
+                  raise SystemExit('Could not locate the app.js script tag; stop before publishing.')
+              html = html.replace(app_tag, app_tag + '\n  ' + feature_tag, 1)
+
+          html = html.replace(
+              '<span class="status-pending">○</span><span>GitHub Pages 網址發布</span><b>待授權 Repository</b>',
+              '<span class="status-check">✓</span><span>GitHub Pages 網址發布</span><b>已發布</b>'
+          )
+          index_path.write_text(html, encoding='utf-8')
+
+          sw_path = Path('site/sw.js')
+          sw = sw_path.read_text(encoding='utf-8')
+          sw = sw.replace('toeic-vocab-room-cloud-v2', 'toeic-vocab-room-cloud-v3')
+          sw = sw.replace("'./cloud-sync.js', './manifest.json'", "'./cloud-sync.js', './feature-updates.js', './manifest.json'")
+          sw_path.write_text(sw, encoding='utf-8')
+
+          if feature_tag not in index_path.read_text(encoding='utf-8'):
+              raise SystemExit('Feature script was not added to index.html.')
+          if './feature-updates.js' not in sw_path.read_text(encoding='utf-8'):
+              raise SystemExit('Feature script was not added to the service-worker cache.')
+          print('TOEIC feature updates injected successfully.')
+          PY
+
       - name: Upload site artifact
         uses: actions/upload-pages-artifact@v3
         with:
