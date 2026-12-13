@@ -25,15 +25,70 @@ jobs:
         uses: actions/checkout@v4
       - name: Configure Pages
         uses: actions/configure-pages@v5
-        with:
-          enablement: true
-      - name: Rebuild static site from source bundle
+      - name: Repair and rebuild static site bundle
+        shell: bash
         run: |
-          mkdir -p site
-          cat site.bundle.part* > /tmp/site-bundle.b64
-          base64 --decode /tmp/site-bundle.b64 | tar -xz -C site
+          python - <<'PY'
+          import base64, gzip, hashlib, pathlib, zlib
+
+          root = pathlib.Path('.')
+          names = [f'site.bundle.part{i:02d}' for i in range(11)]
+          parts = [ (root / name).read_text(encoding='ascii').strip() for name in names ]
+
+          # One copied segment can contain a single accidental extra character.
+          # Locate the exact deletion by checking the decompressed archive prefix hash.
+          target_prefix = '0d9ab50b9101623e89f769e06a567f15827a5646c1e20b4c327cf853970a326a'
+          segment = 5
+          original = parts[segment]
+          repaired = None
+          for pos in range(len(original)):
+              parts[segment] = original[:pos] + original[pos + 1:]
+              try:
+                  prefix = ''.join(parts[:8])
+                  compressed = base64.b64decode(prefix, validate=True)
+                  decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                  plain = decoder.decompress(compressed)
+                  if hashlib.sha256(plain).hexdigest() == target_prefix:
+                      repaired = pos
+                      break
+              except Exception:
+                  pass
+          if repaired is None:
+              raise SystemExit('Could not validate the website bundle prefix. Stop deployment to avoid publishing corrupt files.')
+          print(f'Repaired segment {segment:02d} at character {repaired}.')
+
+          target_archive = '9106e0c22392e23cb2fed50aa3e1210d58899a878d11bff4f99fd04ea7a55b4c'
+          segment = 8
+          original = parts[segment]
+          repaired = None
+          for pos in range(len(original)):
+              parts[segment] = original[:pos] + original[pos + 1:]
+              try:
+                  compressed = base64.b64decode(''.join(parts), validate=True)
+                  archive = gzip.decompress(compressed)
+                  if hashlib.sha256(archive).hexdigest() == target_archive:
+                      repaired = pos
+                      break
+              except Exception:
+                  pass
+          if repaired is None:
+              raise SystemExit('Could not validate the complete website bundle. Stop deployment to avoid publishing corrupt files.')
+          print(f'Repaired segment {segment:02d} at character {repaired}.')
+
+          encoded = ''.join(parts)
+          archive_bytes = base64.b64decode(encoded, validate=True)
+          archive_path = pathlib.Path('/tmp/toeic-site.tar.gz')
+          archive_path.write_bytes(archive_bytes)
+          with gzip.open(archive_path, 'rb') as stream:
+              stream.read(1)
+          pathlib.Path('site').mkdir(exist_ok=True)
+          import tarfile
+          with tarfile.open(archive_path, 'r:gz') as tar:
+              tar.extractall('site')
+          PY
           test -f site/index.html
           test -f site/app.js
+          test -f site/styles.css
       - name: Upload site artifact
         uses: actions/upload-pages-artifact@v3
         with:
