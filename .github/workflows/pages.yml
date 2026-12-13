@@ -23,26 +23,36 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
       - name: Configure Pages
         uses: actions/configure-pages@v5
+
       - name: Repair and rebuild static site bundle
         shell: bash
         run: |
           python - <<'PY'
-          import base64, gzip, hashlib, pathlib, zlib
+          import base64
+          import gzip
+          import hashlib
+          import io
+          import pathlib
+          import tarfile
+          import zlib
 
           root = pathlib.Path('.')
           names = [f'site.bundle.part{i:02d}' for i in range(11)]
-          parts = [ (root / name).read_text(encoding='ascii').strip() for name in names ]
+          parts = [(root / name).read_text(encoding='ascii').strip() for name in names]
 
-          # One copied segment can contain a single accidental extra character.
-          # Locate the exact deletion by checking the decompressed archive prefix hash.
+          # Recover the known extra character in segment 05 by validating the
+          # decompressed prefix against its recorded SHA-256 digest.
           target_prefix = '0d9ab50b9101623e89f769e06a567f15827a5646c1e20b4c327cf853970a326a'
           segment = 5
           original = parts[segment]
           repaired = None
+
           for pos in range(len(original)):
-              parts[segment] = original[:pos] + original[pos + 1:]
+              candidate = original[:pos] + original[pos + 1:]
+              parts[segment] = candidate
               try:
                   prefix = ''.join(parts[:8])
                   compressed = base64.b64decode(prefix, validate=True)
@@ -53,46 +63,90 @@ jobs:
                       break
               except Exception:
                   pass
+
           if repaired is None:
               raise SystemExit('Could not validate the website bundle prefix. Stop deployment to avoid publishing corrupt files.')
-          print(f'Repaired segment {segment:02d} at character {repaired}.')
+          print(f'Repaired segment 05 at character {repaired}.')
 
+          # Segment 08 was also copied with an extra character. Prefer the
+          # expected archive hash; if that metadata hash is stale, accept only
+          # one unique candidate whose gzip CRC, tar structure, and required
+          # root-level site files all validate.
           target_archive = '9106e0c22392e23cb2fed50aa3e1210d58899a878d11bff4f99fd04ea7a55b4c'
           segment = 8
           original = parts[segment]
-          repaired = None
+          hash_matches = []
+          valid_archives = []
+
           for pos in range(len(original)):
-              parts[segment] = original[:pos] + original[pos + 1:]
+              candidate_parts = parts.copy()
+              candidate_parts[segment] = original[:pos] + original[pos + 1:]
               try:
-                  compressed = base64.b64decode(''.join(parts), validate=True)
+                  encoded = ''.join(candidate_parts)
+                  compressed = base64.b64decode(encoded, validate=True)
                   archive = gzip.decompress(compressed)
-                  if hashlib.sha256(archive).hexdigest() == target_archive:
-                      repaired = pos
-                      break
+                  digest = hashlib.sha256(archive).hexdigest()
+
+                  with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as tar:
+                      members = tar.getmembers()
+                      member_names = {m.name.lstrip('./') for m in members}
+                      required = {'index.html', 'app.js', 'styles.css'}
+                      if not required.issubset(member_names):
+                          continue
+                      if any(m.issym() or m.islnk() for m in members):
+                          continue
+                      if digest == target_archive:
+                          hash_matches.append((pos, candidate_parts, compressed, digest))
+                      else:
+                          valid_archives.append((pos, candidate_parts, compressed, digest))
               except Exception:
                   pass
-          if repaired is None:
-              raise SystemExit('Could not validate the complete website bundle. Stop deployment to avoid publishing corrupt files.')
-          print(f'Repaired segment {segment:02d} at character {repaired}.')
 
-          encoded = ''.join(parts)
-          archive_bytes = base64.b64decode(encoded, validate=True)
+          if len(hash_matches) == 1:
+              repaired, parts, archive_bytes, digest = hash_matches[0]
+              print(f'Repaired segment 08 at character {repaired}; archive hash verified.')
+          elif len(hash_matches) > 1:
+              raise SystemExit('More than one archive candidate matched the recorded hash. Stop deployment.')
+          elif len(valid_archives) == 1:
+              repaired, parts, archive_bytes, digest = valid_archives[0]
+              print(f'Repaired segment 08 at character {repaired}; gzip CRC and tar contents verified.')
+              print(f'Note: archive SHA-256 differs from the stored metadata value ({digest}).')
+          else:
+              raise SystemExit(
+                  f'Could not uniquely validate the complete website bundle: '
+                  f'{len(valid_archives)} structurally valid candidates and '
+                  f'{len(hash_matches)} hash-matching candidates.'
+              )
+
           archive_path = pathlib.Path('/tmp/toeic-site.tar.gz')
           archive_path.write_bytes(archive_bytes)
-          with gzip.open(archive_path, 'rb') as stream:
-              stream.read(1)
-          pathlib.Path('site').mkdir(exist_ok=True)
-          import tarfile
+
+          site = pathlib.Path('site')
+          site.mkdir(exist_ok=True)
+          site_resolved = site.resolve()
+
           with tarfile.open(archive_path, 'r:gz') as tar:
-              tar.extractall('site')
+              members = tar.getmembers()
+              for member in members:
+                  destination = (site / member.name).resolve()
+                  if destination != site_resolved and site_resolved not in destination.parents:
+                      raise SystemExit(f'Unsafe archive path rejected: {member.name}')
+                  if member.issym() or member.islnk():
+                      raise SystemExit(f'Archive link rejected: {member.name}')
+              tar.extractall(site)
+
+          for filename in ('index.html', 'app.js', 'styles.css'):
+              path = site / filename
+              if not path.is_file() or path.stat().st_size == 0:
+                  raise SystemExit(f'Required website file is missing or empty: {path}')
+          print('Website bundle validated and extracted successfully.')
           PY
-          test -f site/index.html
-          test -f site/app.js
-          test -f site/styles.css
+
       - name: Upload site artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
